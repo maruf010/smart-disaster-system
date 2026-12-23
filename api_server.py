@@ -42,18 +42,32 @@ def handle_action(action: str, payload: dict):
             username = (payload.get("username") or "").strip()
             password = (payload.get("password") or "").strip()
             user = cur.execute(
-                "SELECT id, username, role, full_name, phone FROM users WHERE username = ? AND password = ?",
+                "SELECT id, username, role, full_name, phone, email, location, created_at, last_login, login_count FROM users WHERE username = ? AND password = ?",
                 (username, password),
             ).fetchone()
             if not user:
                 return {"ok": False, "error": "Invalid username or password"}
-            return {"ok": True, "data": row_to_dict(user)}
+            cur.execute(
+                "UPDATE users SET last_login = CURRENT_TIMESTAMP, login_count = COALESCE(login_count, 0) + 1 WHERE id = ?",
+                (user["id"],),
+            )
+            conn.commit()
+            updated = cur.execute(
+                "SELECT id, username, role, full_name, phone, email, location, created_at, last_login, login_count FROM users WHERE id = ?",
+                (user["id"],),
+            ).fetchone()
+            return {"ok": True, "data": row_to_dict(updated)}
 
         elif action == "register":
             username = (payload.get("username") or "").strip()
             password = (payload.get("password") or "").strip()
             full_name = (payload.get("full_name") or "").strip()
             phone = (payload.get("phone") or "").strip()
+            email = (payload.get("email") or "").strip()
+            location = (payload.get("location") or "").strip()
+            requested_role = (payload.get("role") or "CITIZEN").strip().upper()
+            if requested_role not in ("CITIZEN", "VENDOR", "VOLUNTEER"):
+                requested_role = "CITIZEN"
             if not username or not password:
                 return {"ok": False, "error": "Username and password are required"}
             existing = cur.execute(
@@ -62,16 +76,39 @@ def handle_action(action: str, payload: dict):
             if existing:
                 return {"ok": False, "error": "Username already exists"}
             cur.execute(
-                "INSERT INTO users (username, password, role, full_name, phone) VALUES (?, ?, 'CITIZEN', ?, ?)",
-                (username, password, full_name, phone),
+                "INSERT INTO users (username, password, role, full_name, phone, email, location, last_login, login_count) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 1)",
+                (username, password, requested_role, full_name, phone, email, location),
             )
             conn.commit()
             user_id = cur.lastrowid
             user = cur.execute(
-                "SELECT id, username, role, full_name, phone FROM users WHERE id = ?",
+                "SELECT id, username, role, full_name, phone, email, location, created_at, last_login, login_count FROM users WHERE id = ?",
                 (user_id,),
             ).fetchone()
             return {"ok": True, "data": row_to_dict(user)}
+
+        elif action == "list_users":
+            rows = cur.execute(
+                """
+                SELECT u.id, u.username, u.role, u.full_name, u.phone, u.email, u.location,
+                       u.created_at, u.last_login, COALESCE(u.login_count, 0) AS login_count,
+                       COUNT(e.id) AS sos_count
+                FROM users u
+                LEFT JOIN emergency_requests e ON e.user_id = u.id
+                GROUP BY u.id
+                ORDER BY u.last_login DESC, u.id DESC
+                """
+            ).fetchall()
+            return {"ok": True, "data": rows_to_list(rows)}
+
+        elif action == "update_user_role":
+            u_id = int(payload["id"])
+            new_role = (payload.get("role") or "CITIZEN").strip().upper()
+            if new_role not in ("ADMIN", "CITIZEN", "VENDOR", "VOLUNTEER"):
+                return {"ok": False, "error": "Invalid role"}
+            cur.execute("UPDATE users SET role = ? WHERE id = ?", (new_role, u_id))
+            conn.commit()
+            return {"ok": True, "data": {"id": u_id, "role": new_role}}
 
         elif action == "dashboard_summary":
             disasters = rows_to_list(
@@ -133,6 +170,7 @@ def handle_action(action: str, payload: dict):
                         "total_volunteers": len(volunteers),
                         "open_roads": len(open_roads),
                         "total_roads": len(roads),
+                        "total_users": cur.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"],
                     },
                     "active_disasters": active_disasters,
                     "top_emergencies": emergencies[:8],
